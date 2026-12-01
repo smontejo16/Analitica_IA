@@ -4,14 +4,23 @@ Genera cursos aleatorios con la misma estructura de la base de virtualidad
 (programa, modalidad, fechas, estudiantes, estado del curso, sede...) y con
 proporciones parecidas a las reales, y presenta un análisis exploratorio.
 Los datos son simulados: no contienen nombres de profesores ni datos reales.
+Incluye un asistente con modelos de Groq (por ejemplo GPT-OSS de OpenAI) que
+redacta hallazgos, conversa sobre el EDA y permite exportar el resultado.
 """
 
+import hashlib
+import re
 import unicodedata
+from datetime import datetime
+from io import BytesIO
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from docx import Document
+from docx.shared import Pt
+from groq import Groq
 
 st.set_page_config(page_title="EDA de virtualidad", page_icon="🎓", layout="wide")
 
@@ -92,6 +101,168 @@ def elegir(label, opciones, default, key, multi=False, segmentado=False, fmt=et)
 
 def sin_acentos(texto):
     return "".join(c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn")
+
+
+def variantes_etiquetas(d):
+    """Valores que solo difieren en tildes, mayúsculas o espacios."""
+    hallazgos = []
+    for c in CATEGORICAS:
+        s = d[c].dropna().astype(str)
+        clave = s.map(lambda v: sin_acentos(v).strip().lower())
+        grupos = pd.DataFrame({"valor": s, "clave": clave}).groupby("clave")["valor"].unique()
+        for _, valores in grupos.items():
+            if len(valores) > 1:
+                hallazgos.append({"Columna": et(c),
+                                  "Variantes encontradas": " | ".join(f"«{v}»" for v in valores)})
+    return hallazgos
+
+
+# ---------------------------------------------------------------------------
+# Resumen del EDA para el modelo de lenguaje (solo datos agregados)
+# ---------------------------------------------------------------------------
+def resumen_eda(d):
+    partes = [
+        f"Datos simulados de oferta de cursos virtuales: {len(d)} ofertas, {d['codigo'].nunique()} "
+        f"asignaturas, {d['programa'].nunique()} programas, semestres {d['semestre'].min()} a {d['semestre'].max()}.",
+        "Estadísticos numéricos:\n" + d[NUMERICAS].describe().T.round(2).rename(index=ETIQUETAS).to_string(),
+    ]
+    for c in CATEGORICAS:
+        if c == "semestre":
+            continue
+        vc = d[c].value_counts(normalize=True, dropna=False).head(12).mul(100).round(1)
+        texto = "; ".join(f"{k if pd.notna(k) else 'vacío'}: {v} %" for k, v in vc.items())
+        partes.append(f"Distribución de {et(c)}: {texto}")
+
+    sem = d.groupby("semestre").agg(
+        cursos=("codigo", "size"),
+        estudiantes_total=("estudiantes", "sum"),
+        estudiantes_promedio=("estudiantes", "mean"),
+        horas_diseno_total=("horas_diseno", "sum"),
+    ).round(1)
+    partes.append("Evolución por semestre:\n" + sem.to_string())
+    partes.append("Modalidad del curso por semestre (%):\n"
+                  + pd.crosstab(d["semestre"], d["modalidad_curso"], normalize="index").mul(100).round(1).to_string())
+    partes.append("Estado del curso por semestre (%):\n"
+                  + pd.crosstab(d["semestre"], d["estado_curso"], normalize="index").mul(100).round(1).to_string())
+
+    meses = d["fecha_inicio"].dt.month.value_counts().sort_index()
+    partes.append("Inicios de curso por mes (todos los años): "
+                  + "; ".join(f"{MESES[m - 1]}: {v}" for m, v in meses.items()))
+
+    partes.append("Correlaciones entre variables numéricas:\n"
+                  + d[NUMERICAS].corr().round(2).rename(index=ETIQUETAS, columns=ETIQUETAS).to_string())
+    for grupo in ["modalidad_curso", "tipo_programa", "estado_curso", "escuela", "di_responsable"]:
+        tabla = d.groupby(grupo)[["estudiantes", "duracion_dias", "horas_diseno"]].mean().round(1)
+        tabla["cursos"] = d.groupby(grupo).size()
+        partes.append(f"Promedios por {et(grupo)}:\n" + tabla.rename(columns=ETIQUETAS).to_string())
+
+    ejec = d["estado_ejecucion"].value_counts()
+    partes.append("Estado de ejecución hoy: " + "; ".join(f"{k}: {v}" for k, v in ejec.items()))
+
+    vacios = d.isna().mean().mul(100).round(1)
+    vacios = vacios[vacios > 0]
+    calidad = [f"Filas duplicadas: {int(d.duplicated().sum())}",
+               "Vacíos (%): " + ("; ".join(f"{et(k)}: {v}" for k, v in vacios.items()) or "ninguno")]
+    variantes = variantes_etiquetas(d)
+    if variantes:
+        calidad.append("Etiquetas inconsistentes: " + "; ".join(
+            f"{v['Columna']}: {v['Variantes encontradas']}" for v in variantes))
+    partes.append("Calidad de datos:\n" + "\n".join(calidad))
+    return "\n\n".join(partes)
+
+
+# ---------------------------------------------------------------------------
+# Modelo de lenguaje (Groq)
+# ---------------------------------------------------------------------------
+MODELOS_PREFERIDOS = {
+    "openai/gpt-oss-120b": "GPT-OSS 120B (OpenAI)",
+    "openai/gpt-oss-20b": "GPT-OSS 20B (OpenAI, más rápido)",
+    "llama-3.3-70b-versatile": "Llama 3.3 70B (Meta)",
+}
+EXCLUIR_MODELOS = ("whisper", "guard", "tts", "orpheus", "safeguard", "compound", "playai")
+
+SISTEMA = (
+    "Eres analista de datos educativos en una unidad de educación virtual universitaria. "
+    "Respondes siempre en español, con lenguaje claro para personas no técnicas. "
+    "Te basas únicamente en el resumen del análisis exploratorio que se te entrega: no inventes cifras "
+    "ni supongas datos que no aparecen. Si algo no se puede responder con el resumen, dilo. "
+    "Recuerda que los datos son simulados. No uses tablas: escribe en párrafos y listas cortas."
+)
+
+
+def mensaje_error(error):
+    texto = str(error)
+    if "401" in texto or "invalid_api_key" in texto.lower() or "invalid api key" in texto.lower():
+        return "La API key no es válida. Revísela en console.groq.com/keys."
+    if "429" in texto or "rate limit" in texto.lower():
+        return "Se alcanzó el límite de uso de Groq. Espere un momento o elija un modelo más liviano."
+    return f"No se pudo obtener respuesta del modelo: {texto}"
+
+
+def responder(api_key, modelo, mensajes, temperatura):
+    """Devuelve la respuesta del modelo por partes para mostrarla mientras se escribe."""
+    cliente = Groq(api_key=api_key)
+    flujo = cliente.chat.completions.create(
+        model=modelo, messages=mensajes, temperature=temperatura,
+        max_completion_tokens=4096, stream=True,
+    )
+    for parte in flujo:
+        if parte.choices and parte.choices[0].delta.content:
+            yield parte.choices[0].delta.content
+
+
+# ---------------------------------------------------------------------------
+# Exportación
+# ---------------------------------------------------------------------------
+def construir_markdown(hallazgos, chat, resumen, incluir_chat, incluir_resumen, meta):
+    partes = ["# Hallazgos del análisis exploratorio de la oferta virtual", f"_{meta}_"]
+    if hallazgos:
+        partes += ["## Hallazgos", hallazgos["texto"], f"_Generado con {hallazgos['modelo']}._"]
+    if incluir_chat and chat:
+        partes.append("## Conversación sobre el EDA")
+        for m in chat:
+            rol = "Pregunta" if m["role"] == "user" else "Respuesta"
+            partes.append(f"**{rol}:** {m['content']}")
+    if incluir_resumen:
+        partes += ["## Resumen técnico del EDA", "```", resumen, "```"]
+    return "\n\n".join(partes)
+
+
+def agregar_texto(parrafo, texto):
+    for i, trozo in enumerate(re.split(r"\*\*(.+?)\*\*", texto)):
+        if trozo:
+            run = parrafo.add_run(trozo.replace("`", "").replace("_", "") if i % 2 == 0 else trozo)
+            run.bold = i % 2 == 1
+
+
+def markdown_a_word(md):
+    doc = Document()
+    en_codigo = False
+    for linea in md.splitlines():
+        if linea.strip().startswith("```"):
+            en_codigo = not en_codigo
+            continue
+        if en_codigo:
+            if not linea.strip():
+                continue
+            run = doc.add_paragraph().add_run(linea)
+            run.font.name = "Consolas"
+            run.font.size = Pt(8)
+            continue
+        if not linea.strip():
+            continue
+        titulo = re.match(r"^(#{1,4})\s+(.*)", linea)
+        if titulo:
+            doc.add_heading(titulo.group(2).replace("**", ""), level=min(len(titulo.group(1)), 4))
+        elif re.match(r"^\s*[-*•]\s+", linea):
+            agregar_texto(doc.add_paragraph(style="List Bullet"), re.sub(r"^\s*[-*•]\s+", "", linea))
+        elif re.match(r"^\s*\d+[.)]\s+", linea):
+            agregar_texto(doc.add_paragraph(style="List Number"), re.sub(r"^\s*\d+[.)]\s+", "", linea))
+        else:
+            agregar_texto(doc.add_paragraph(), linea)
+    buffer = BytesIO()
+    doc.save(buffer)
+    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +427,41 @@ st.sidebar.download_button(
     file_name="virtualidad_sintetica.csv", mime="text/csv",
 )
 
+st.sidebar.header("Asistente IA")
+try:
+    clave_guardada = st.secrets.get("GROQ_API_KEY", "")
+except Exception:
+    clave_guardada = ""
+api_key = st.sidebar.text_input(
+    "API key de Groq", value=clave_guardada, type="password",
+    help="Se usa solo durante esta sesión y no se guarda en ningún lado.",
+).strip()
+st.sidebar.caption("Puede crear una clave gratuita en [console.groq.com/keys](https://console.groq.com/keys).")
+
+modelo, temperatura = None, 0.3
+if api_key:
+    huella_clave = hashlib.sha256(api_key.encode()).hexdigest()
+    if st.session_state.get("huella_clave") != huella_clave:
+        try:
+            ids = [m.id for m in Groq(api_key=api_key).models.list().data]
+            st.session_state["modelos"] = ids
+            st.session_state["huella_clave"] = huella_clave
+        except Exception as error:
+            st.session_state.pop("modelos", None)
+            st.sidebar.error(mensaje_error(error))
+    ids = st.session_state.get("modelos", [])
+    disponibles = [m for m in MODELOS_PREFERIDOS if m in ids]
+    disponibles += [m for m in sorted(ids) if m not in disponibles
+                    and not any(x in m.lower() for x in EXCLUIR_MODELOS)][: max(0, 6 - len(disponibles))]
+    if disponibles:
+        modelo = st.sidebar.radio("Modelo", disponibles, format_func=lambda m: MODELOS_PREFERIDOS.get(m, m))
+        temperatura = st.sidebar.slider("Creatividad de las respuestas", 0.0, 1.0, 0.3, 0.1,
+                                        help="Valores bajos dan respuestas más precisas y constantes")
+        st.sidebar.success("Asistente listo.")
+    elif ids:
+        st.sidebar.error("La cuenta no tiene modelos de texto disponibles.")
+listo = bool(api_key and modelo)
+
 # ---------------------------------------------------------------------------
 # Encabezado
 # ---------------------------------------------------------------------------
@@ -276,7 +482,8 @@ c3.metric("Programas", df_f["programa"].nunique())
 c4.metric("Estudiantes promedio", f"{df_f['estudiantes'].mean():.1f}")
 c5.metric("Cursos nuevos", f"{df_f['estado_curso'].isin(['Nuevo', 'Nueva']).mean():.1%}")
 
-tabs = st.tabs(["Resumen", "Distribuciones", "Tendencias", "Relaciones", "Calidad de datos"])
+tabs = st.tabs(["Resumen", "Distribuciones", "Tendencias", "Relaciones", "Calidad de datos",
+                "Hallazgos con IA"])
 
 # ---------------------------------------------------------------------------
 # Resumen
@@ -435,18 +642,127 @@ with tabs[4]:
         st.plotly_chart(fig)
 
     st.subheader("Etiquetas escritas de varias formas")
-    hallazgos = []
-    for c in CATEGORICAS:
-        s = df_f[c].dropna().astype(str)
-        clave = s.map(lambda v: sin_acentos(v).strip().lower())
-        grupos = pd.DataFrame({"valor": s, "clave": clave}).groupby("clave")["valor"].unique()
-        for _, valores in grupos.items():
-            if len(valores) > 1:
-                hallazgos.append({"Columna": et(c),
-                                  "Variantes encontradas": " | ".join(f"«{v}»" for v in valores)})
+    hallazgos = variantes_etiquetas(df_f)
     if hallazgos:
         st.dataframe(pd.DataFrame(hallazgos), hide_index=True)
         st.caption("Se agrupan valores que solo difieren en tildes, mayúsculas o espacios. "
                    "Errores de digitación como «Sin cmabios» se ven en la pestaña Distribuciones.")
     else:
         st.write("No se encontraron etiquetas inconsistentes.")
+
+# ---------------------------------------------------------------------------
+# Hallazgos con IA, chat y exportación
+# ---------------------------------------------------------------------------
+with tabs[5]:
+    resumen = resumen_eda(df_f)
+    huella_datos = hashlib.md5(resumen.encode()).hexdigest()
+
+    st.caption("Al modelo solo se envía un resumen agregado del EDA (conteos, porcentajes, promedios y "
+               "correlaciones). Las filas de datos nunca salen de la aplicación.")
+    with st.expander("Ver el resumen que recibe el modelo"):
+        st.code(resumen, language=None)
+
+    if not listo:
+        st.info("Escriba su API key de Groq en la barra lateral para generar hallazgos y chatear sobre el EDA.")
+
+    # --- Hallazgos -----------------------------------------------------------
+    st.subheader("Hallazgos")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        extension = elegir("Extensión", ["Breve", "Detallado"], "Detallado", "ia_ext", segmentado=True, fmt=str)
+    with col_b:
+        publico = elegir("Dirigido a", ["Equipo de diseño instruccional", "Directivos"],
+                         "Equipo de diseño instruccional", "ia_publico", segmentado=True, fmt=str)
+    instrucciones = st.text_area("Instrucciones adicionales (opcional)", height=70,
+                                 placeholder="Ejemplo: enfóquese en los cursos autocontenidos y en la carga de diseño")
+
+    if st.button("Generar hallazgos", type="primary", disabled=not listo):
+        largo = ("entre 150 y 250 palabras" if extension == "Breve"
+                 else "entre 500 y 800 palabras")
+        pedido = (
+            f"Resumen del análisis exploratorio:\n\n{resumen}\n\n"
+            f"Redacta los hallazgos principales para {publico.lower()}, {largo}. "
+            "Usa estos subtítulos con ###: Panorama general, Tendencias en el tiempo, Diferencias entre grupos, "
+            "Relaciones entre variables, Calidad de los datos y Recomendaciones. "
+            "Cita cifras concretas del resumen en cada punto."
+        )
+        if instrucciones.strip():
+            pedido += f" Indicaciones adicionales del usuario: {instrucciones.strip()}"
+        try:
+            with st.container(border=True):
+                texto = st.write_stream(responder(
+                    api_key, modelo, [{"role": "system", "content": SISTEMA}, {"role": "user", "content": pedido}],
+                    temperatura,
+                ))
+            st.session_state["hallazgos"] = {
+                "texto": texto, "modelo": MODELOS_PREFERIDOS.get(modelo, modelo),
+                "huella": huella_datos, "fecha": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            }
+        except Exception as error:
+            st.error(mensaje_error(error))
+    elif "hallazgos" in st.session_state:
+        h = st.session_state["hallazgos"]
+        if h["huella"] != huella_datos:
+            st.warning("Los datos o los filtros cambiaron después de generar estos hallazgos. "
+                       "Pulse «Generar hallazgos» para actualizarlos.")
+        with st.container(border=True):
+            st.markdown(h["texto"])
+        st.caption(f"Generado con {h['modelo']} el {h['fecha']}.")
+
+    # --- Chat ----------------------------------------------------------------
+    st.subheader("Chat sobre el EDA")
+    chat = st.session_state.setdefault("chat", [])
+
+    sugerencias = ["¿Qué tendencia es la más importante?",
+                   "¿Qué problemas de calidad conviene corregir primero?",
+                   "¿Qué recomendaría para planear el próximo semestre?"]
+    pregunta = None
+    for col, sugerencia in zip(st.columns(len(sugerencias)), sugerencias):
+        if col.button(sugerencia, disabled=not listo):
+            pregunta = sugerencia
+
+    for m in chat:
+        with st.chat_message(m["role"]):
+            st.markdown(m["content"])
+
+    escrita = st.chat_input("Pregunte algo sobre el EDA", disabled=not listo)
+    pregunta = escrita or pregunta
+
+    if pregunta:
+        chat.append({"role": "user", "content": pregunta})
+        with st.chat_message("user"):
+            st.markdown(pregunta)
+        contexto = f"{SISTEMA}\n\nResumen del análisis exploratorio actual:\n\n{resumen}"
+        if "hallazgos" in st.session_state:
+            contexto += f"\n\nHallazgos redactados previamente:\n\n{st.session_state['hallazgos']['texto']}"
+        mensajes = [{"role": "system", "content": contexto}] + chat[-12:]
+        with st.chat_message("assistant"):
+            try:
+                respuesta = st.write_stream(responder(api_key, modelo, mensajes, temperatura))
+                chat.append({"role": "assistant", "content": respuesta})
+            except Exception as error:
+                chat.pop()
+                st.error(mensaje_error(error))
+
+    if chat and st.button("Borrar conversación"):
+        st.session_state["chat"] = []
+        st.rerun()
+
+    # --- Exportación ---------------------------------------------------------
+    st.subheader("Exportar")
+    hallazgos_ia = st.session_state.get("hallazgos")
+    col_a, col_b = st.columns(2)
+    incluir_chat = col_a.toggle("Incluir la conversación", value=True, disabled=not chat)
+    incluir_resumen = col_b.toggle("Incluir el resumen técnico del EDA", value=not hallazgos_ia)
+
+    if not hallazgos_ia and not (incluir_chat and chat) and not incluir_resumen:
+        st.info("Genere hallazgos, converse con el asistente o incluya el resumen técnico para exportar.")
+    else:
+        meta = (f"Datos simulados: {len(df_f)} cursos, semilla {semilla}, años {anio_ini} a {anio_fin}. "
+                f"Exportado el {datetime.now().strftime('%Y-%m-%d %H:%M')}.")
+        md = construir_markdown(hallazgos_ia, chat, resumen, incluir_chat, incluir_resumen, meta)
+        col_a, col_b = st.columns(2)
+        col_a.download_button("Descargar en Word", markdown_a_word(md), file_name="hallazgos_eda.docx",
+                              mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        col_b.download_button("Descargar en Markdown", md.encode("utf-8"), file_name="hallazgos_eda.md",
+                              mime="text/markdown")
