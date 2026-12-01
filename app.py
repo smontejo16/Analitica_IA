@@ -6,8 +6,11 @@ proporciones parecidas a las reales, y presenta un análisis exploratorio.
 Los datos son simulados: no contienen nombres de profesores ni datos reales.
 Incluye un asistente con modelos de Groq (por ejemplo GPT-OSS de OpenAI) que
 redacta hallazgos, conversa sobre el EDA y permite exportar el resultado.
+Con OCR (modelos de visión de Groq) se puede leer texto de imágenes o PDF
+y sumarlo como contexto para los hallazgos y el chat.
 """
 
+import base64
 import hashlib
 import re
 import unicodedata
@@ -21,6 +24,7 @@ import streamlit as st
 from docx import Document
 from docx.shared import Pt
 from groq import Groq
+from PIL import Image
 
 st.set_page_config(page_title="EDA de virtualidad", page_icon="🎓", layout="wide")
 
@@ -190,6 +194,71 @@ SISTEMA = (
 )
 
 
+MODELOS_VISION = {
+    "qwen/qwen3.8-27b": "Qwen 3.8 27B",
+    "qwen/qwen3.6-27b": "Qwen 3.6 27B",
+    "meta-models/muse-spark-open": "Muse Spark (Meta)",
+    "meta-llama/llama-4-maverick-17b-128e-instruct": "Llama 4 Maverick",
+    "meta-llama/llama-4-scout-17b-16e-instruct": "Llama 4 Scout",
+}
+PISTAS_VISION = ("vision", "qwen3.6", "qwen3.8", "llama-4", "muse", "-vl")
+MAX_PAGINAS_PDF = 5
+MAX_CONTEXTO_OCR = 12000
+
+PROMPTS_OCR = {
+    "Solo texto": (
+        "Transcribe todo el texto visible en la imagen respetando el orden de lectura. Conserva números, "
+        "porcentajes, títulos, etiquetas de ejes y leyendas. Devuelve solo el texto, sin comentarios."
+    ),
+    "Texto y gráficos": (
+        "La imagen puede ser una captura de un dashboard, un informe o un documento. Primero transcribe el "
+        "texto visible (títulos, cifras, etiquetas, ejes y leyendas). Después describe en pocas líneas qué "
+        "muestra cada gráfico o tabla y la tendencia principal que se observa. Responde en español y no "
+        "inventes cifras que no se vean en la imagen."
+    ),
+}
+
+
+def a_jpeg(contenido, lado_max=1600):
+    """Reduce la imagen para no superar los límites de tamaño de la API."""
+    img = Image.open(BytesIO(contenido)).convert("RGB")
+    img.thumbnail((lado_max, lado_max))
+    buffer = BytesIO()
+    img.save(buffer, "JPEG", quality=85)
+    return buffer.getvalue()
+
+
+def preparar_imagenes(archivo):
+    """Convierte una imagen o las primeras páginas de un PDF en imágenes JPEG."""
+    datos = archivo.getvalue()
+    if archivo.name.lower().endswith(".pdf"):
+        import pymupdf
+
+        paginas = []
+        with pymupdf.open(stream=datos, filetype="pdf") as doc:
+            for i, pagina in enumerate(doc):
+                if i >= MAX_PAGINAS_PDF:
+                    break
+                paginas.append((f"{archivo.name}, página {i + 1}", pagina.get_pixmap(dpi=150).tobytes("png")))
+        return [(nombre, a_jpeg(img)) for nombre, img in paginas]
+    return [(archivo.name, a_jpeg(datos))]
+
+
+def ocr_imagen(api_key, modelo, imagen, modo):
+    b64 = base64.b64encode(imagen).decode()
+    respuesta = Groq(api_key=api_key).chat.completions.create(
+        model=modelo,
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text": PROMPTS_OCR[modo]},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]}],
+        temperature=0.1,
+        max_completion_tokens=4096,
+    )
+    texto = respuesta.choices[0].message.content or ""
+    return re.sub(r"<think>.*?</think>", "", texto, flags=re.S).strip()
+
+
 def mensaje_error(error):
     texto = str(error)
     if "401" in texto or "invalid_api_key" in texto.lower() or "invalid api key" in texto.lower():
@@ -214,10 +283,12 @@ def responder(api_key, modelo, mensajes, temperatura):
 # ---------------------------------------------------------------------------
 # Exportación
 # ---------------------------------------------------------------------------
-def construir_markdown(hallazgos, chat, resumen, incluir_chat, incluir_resumen, meta):
+def construir_markdown(hallazgos, chat, resumen, incluir_chat, incluir_resumen, meta, ocr="", incluir_ocr=False):
     partes = ["# Hallazgos del análisis exploratorio de la oferta virtual", f"_{meta}_"]
     if hallazgos:
         partes += ["## Hallazgos", hallazgos["texto"], f"_Generado con {hallazgos['modelo']}._"]
+    if incluir_ocr and ocr:
+        partes += ["## Contexto extraído con OCR", ocr]
     if incluir_chat and chat:
         partes.append("## Conversación sobre el EDA")
         for m in chat:
@@ -655,7 +726,6 @@ with tabs[4]:
 # ---------------------------------------------------------------------------
 with tabs[5]:
     resumen = resumen_eda(df_f)
-    huella_datos = hashlib.md5(resumen.encode()).hexdigest()
 
     st.caption("Al modelo solo se envía un resumen agregado del EDA (conteos, porcentajes, promedios y "
                "correlaciones). Las filas de datos nunca salen de la aplicación.")
@@ -664,6 +734,71 @@ with tabs[5]:
 
     if not listo:
         st.info("Escriba su API key de Groq en la barra lateral para generar hallazgos y chatear sobre el EDA.")
+
+    # --- Contexto con OCR ----------------------------------------------------
+    st.subheader("Contexto adicional con OCR")
+    st.caption("Cargue capturas del dashboard, informes, guías o documentos escaneados. Un modelo de visión "
+               "de Groq lee el texto y lo agrega como contexto para los hallazgos y el chat. "
+               f"De los PDF se leen las primeras {MAX_PAGINAS_PDF} páginas.")
+
+    ids_disponibles = st.session_state.get("modelos", []) if api_key else []
+    vision = [m for m in MODELOS_VISION if m in ids_disponibles]
+    vision += [m for m in ids_disponibles if m not in vision and any(x in m.lower() for x in PISTAS_VISION)]
+
+    archivos_ocr = st.file_uploader("Imágenes o PDF para leer", type=["png", "jpg", "jpeg", "webp", "pdf"],
+                                    accept_multiple_files=True, key="archivos_ocr")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        modo_ocr = elegir("Qué extraer", list(PROMPTS_OCR), "Texto y gráficos", "modo_ocr",
+                          segmentado=True, fmt=str)
+    modelo_vision = None
+    with col_b:
+        if vision:
+            modelo_vision = elegir("Modelo de visión", vision, vision[0], "modelo_vision", segmentado=True,
+                                   fmt=lambda m: MODELOS_VISION.get(m, m))
+        elif api_key and ids_disponibles:
+            st.warning("No se encontró un modelo de visión conocido en su cuenta.")
+            modelo_vision = st.text_input(
+                "ID del modelo de visión",
+                help="Consulte los modelos con imágenes en console.groq.com/docs/vision",
+            ).strip() or None
+
+    if st.button("Extraer texto con OCR", disabled=not (api_key and modelo_vision and archivos_ocr)):
+        resultados = []
+        try:
+            imagenes = [img for archivo in archivos_ocr for img in preparar_imagenes(archivo)]
+        except Exception as error:
+            imagenes = []
+            st.error(f"No se pudo abrir uno de los archivos: {error}")
+        progreso = st.progress(0.0, text="Leyendo archivos…")
+        for i, (nombre, imagen) in enumerate(imagenes, start=1):
+            progreso.progress(i / len(imagenes), text=f"Leyendo {nombre} ({i} de {len(imagenes)})")
+            try:
+                resultados.append(f"### {nombre}\n\n{ocr_imagen(api_key, modelo_vision, imagen, modo_ocr)}")
+            except Exception as error:
+                st.error(f"{nombre}: {mensaje_error(error)}")
+        progreso.empty()
+        if resultados:
+            st.session_state["ocr_texto"] = "\n\n".join(resultados)
+            st.success(f"Se leyeron {len(resultados)} imágenes o páginas. Puede corregir el texto abajo.")
+
+    if st.session_state.get("ocr_texto"):
+        st.text_area("Texto extraído (puede editarlo)", key="ocr_texto", height=220)
+        col_a, col_b = st.columns([3, 1])
+        usar_ocr = col_a.toggle("Usar este contexto en los hallazgos y el chat", value=True, key="usar_ocr")
+        if col_b.button("Borrar texto extraído"):
+            del st.session_state["ocr_texto"]
+            st.rerun()
+    else:
+        usar_ocr = False
+
+    contexto_ocr = st.session_state.get("ocr_texto", "").strip()[:MAX_CONTEXTO_OCR] if usar_ocr else ""
+    huella_datos = hashlib.md5((resumen + contexto_ocr).encode()).hexdigest()
+    bloque_ocr = (
+        "\n\nContexto adicional extraído con OCR de documentos o capturas que aportó el usuario. "
+        "Úsalo para complementar el análisis y aclara cuándo una afirmación viene de este contexto y no del EDA:"
+        f"\n\n{contexto_ocr}" if contexto_ocr else ""
+    )
 
     # --- Hallazgos -----------------------------------------------------------
     st.subheader("Hallazgos")
@@ -685,7 +820,7 @@ with tabs[5]:
             "Usa estos subtítulos con ###: Panorama general, Tendencias en el tiempo, Diferencias entre grupos, "
             "Relaciones entre variables, Calidad de los datos y Recomendaciones. "
             "Cita cifras concretas del resumen en cada punto."
-        )
+        ) + bloque_ocr
         if instrucciones.strip():
             pedido += f" Indicaciones adicionales del usuario: {instrucciones.strip()}"
         try:
@@ -732,7 +867,7 @@ with tabs[5]:
         chat.append({"role": "user", "content": pregunta})
         with st.chat_message("user"):
             st.markdown(pregunta)
-        contexto = f"{SISTEMA}\n\nResumen del análisis exploratorio actual:\n\n{resumen}"
+        contexto = f"{SISTEMA}\n\nResumen del análisis exploratorio actual:\n\n{resumen}{bloque_ocr}"
         if "hallazgos" in st.session_state:
             contexto += f"\n\nHallazgos redactados previamente:\n\n{st.session_state['hallazgos']['texto']}"
         mensajes = [{"role": "system", "content": contexto}] + chat[-12:]
@@ -751,16 +886,20 @@ with tabs[5]:
     # --- Exportación ---------------------------------------------------------
     st.subheader("Exportar")
     hallazgos_ia = st.session_state.get("hallazgos")
-    col_a, col_b = st.columns(2)
+    texto_ocr = st.session_state.get("ocr_texto", "").strip()
+    col_a, col_b, col_c = st.columns(3)
     incluir_chat = col_a.toggle("Incluir la conversación", value=True, disabled=not chat)
-    incluir_resumen = col_b.toggle("Incluir el resumen técnico del EDA", value=not hallazgos_ia)
+    incluir_ocr = col_b.toggle("Incluir el texto del OCR", value=True, disabled=not texto_ocr)
+    incluir_resumen = col_c.toggle("Incluir el resumen técnico del EDA", value=not hallazgos_ia)
 
-    if not hallazgos_ia and not (incluir_chat and chat) and not incluir_resumen:
+    if (not hallazgos_ia and not (incluir_chat and chat) and not (incluir_ocr and texto_ocr)
+            and not incluir_resumen):
         st.info("Genere hallazgos, converse con el asistente o incluya el resumen técnico para exportar.")
     else:
         meta = (f"Datos simulados: {len(df_f)} cursos, semilla {semilla}, años {anio_ini} a {anio_fin}. "
                 f"Exportado el {datetime.now().strftime('%Y-%m-%d %H:%M')}.")
-        md = construir_markdown(hallazgos_ia, chat, resumen, incluir_chat, incluir_resumen, meta)
+        md = construir_markdown(hallazgos_ia, chat, resumen, incluir_chat, incluir_resumen, meta,
+                                texto_ocr, incluir_ocr)
         col_a, col_b = st.columns(2)
         col_a.download_button("Descargar en Word", markdown_a_word(md), file_name="hallazgos_eda.docx",
                               mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
